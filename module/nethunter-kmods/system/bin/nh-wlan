@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# nh-wlan monitor [канал, типово 6] | managed | channel <канал> | coex [stop] | status
+# nh-wlan monitor [канал, типово 6] | managed | channel <канал> | coex [stop | channel <канал>] | status
 # Глобальний monitor mode вбудованого Wi-Fi (Qualcomm qcacld-3.0, параметр con_mode=4).
 # Без явно виставленого каналу інтерфейс у моніторі не приймає жодного кадру (NO-CARRIER) —
 # тому monitor завжди ставить канал (типово 6).
@@ -11,6 +11,10 @@
 # лишається ввімкненим (потрібен драйвер інжекції, завантажений із sta_monitor_coexist=1 — так робить
 # nh-wlan-driver). Захват/інжекція на mon0 — інструментами з Kali chroot (airodump-ng/hcxdumptool -i mon0),
 # бо Android-tcpdump не має CAP_NET_RAW на новому інтерфейсі.
+# coex channel <N> — передача радіо монітору: mon0 переходить на канал N (20 МГц, без DFS), Android Wi-Fi
+# відключається від точки, захват на mon0 триває; coex stop повертає радіо, Android підключається знову.
+# Через nl80211 (iw set channel) на ядрі 6.6 не працює: cfg80211 відхиляє зміну каналу монітора, поки є
+# інший активний інтерфейс (-EBUSY), тому канал ставиться через WEXT (iwconfig), який веде прямо в драйвер.
 STATE=/data/adb/nethunter-kmods-wlan
 IFACE=wlan0
 MON=mon0
@@ -31,6 +35,34 @@ iw() {
   if command -v iw >/dev/null 2>&1 && [ "$(command -v iw)" != "iw" ]; then command iw "$@"
   elif [ -x "$KALI/usr/sbin/iw" ]; then chroot "$KALI" /usr/sbin/iw "$@"
   else echo "iw not found (install NetHunter Kali chroot)" >&2; return 127; fi
+}
+
+# iwconfig лише з Kali chroot (у NetHunter-системі його немає)
+iwconfig() {
+  if [ -x "$KALI/usr/sbin/iwconfig" ]; then chroot "$KALI" /usr/sbin/iwconfig "$@"
+  else echo "iwconfig not found (apt install wireless-tools in the Kali chroot)" >&2; return 127; fi
+}
+
+# mon0 піднятий (IFF_UP)
+mon_up() { [ -e /sys/class/net/$MON ] && [ "$(( $(cat /sys/class/net/$MON/flags 2>/dev/null) & 1 ))" = "1" ]; }
+# поточна частота mon0 у МГц
+mon_freq() { iw dev $MON info 2>/dev/null | sed -n 's/.*channel [0-9]* (\([0-9]*\) MHz).*/\1/p' | head -1; }
+# канал -> МГц (2,4 і 5 ГГц)
+chan_freq() {
+  if [ "$1" -eq 14 ]; then echo 2484
+  elif [ "$1" -ge 1 ] && [ "$1" -le 13 ]; then echo $((2407 + 5 * $1))
+  else echo $((5000 + 5 * $1)); fi
+}
+# одна серія спроб передати mon0 на канал $1: драйвер відповідає EBUSY, поки йде сканування/PNO Android
+coex_try_channel() {
+  want=$(chan_freq "$1"); i=1
+  while [ $i -le 6 ]; do
+    mon_up || return 1
+    iwconfig $MON channel "$1" 2>/dev/null
+    [ "$(mon_freq)" = "$want" ] && mon_up && return 0
+    sleep 1; i=$((i + 1))
+  done
+  return 1
 }
 
 # коексистенція доступна, лише якщо драйвер завантажено з sta_monitor_coexist=1 (read-only параметр)
@@ -101,6 +133,24 @@ case "$1" in
     fi
     ;;
   coex)
+    if [ "$2" = "channel" ]; then
+      case "$3" in ''|*[!0-9]*) echo "usage: nh-wlan coex channel <N>"; exit 1 ;; esac
+      mon_up || { "$0" coex || exit 1; sleep 1; }
+      if coex_try_channel "$3"; then
+        echo "$MON on channel $3 ($(mon_freq) MHz), radio handed to the monitor: Android Wi-Fi is disconnected until: nh-wlan coex stop"
+        exit 0
+      fi
+      # Перехід, що зірвався посередині, драйвер завершує зупинкою монітора (стан прошивки невідомий).
+      # Відновлення: повернути радіо Android, дочекатися підключення, підняти спільний mon0 і перейти знову.
+      echo "handoff to channel $3 failed; rebuilding $MON from the shared channel"
+      "$0" coex stop >/dev/null 2>&1
+      wait_for "Android Wi-Fi reconnect" 'cmd wifi status </dev/null 2>/dev/null | grep -q "connected to"' 30 || exit 1
+      "$0" coex >/dev/null || { echo "failed to recreate $MON"; exit 1; }
+      sleep 1
+      coex_try_channel "$3" || { echo "handoff to channel $3 failed (channel disabled, DFS, or radio busy); $MON stays on the shared channel"; exit 1; }
+      echo "$MON on channel $3 ($(mon_freq) MHz), radio handed to the monitor: Android Wi-Fi is disconnected until: nh-wlan coex stop"
+      exit 0
+    fi
     if [ "$2" = "stop" ]; then
       [ -e /sys/class/net/$MON ] || { echo "$MON not present"; exit 0; }
       # wifi-vdev видаляється лише через nl80211 (iw dev del), НЕ через ip link del (rtnetlink -> EPERM);
@@ -136,6 +186,7 @@ case "$1" in
     fi
     echo "coexistence monitor: $MON up alongside $IFACE on $(iw dev $IFACE link 2>/dev/null | sed -n 's/.*freq: *\([0-9]*\).*/\1 MHz/p' | head -1) (STA stays connected)"
     echo "capture/inject on $MON from the Kali chroot, e.g.: airodump-ng -i $MON  |  hcxdumptool -i $MON"
+    echo "other channel (disconnects Android Wi-Fi): nh-wlan coex channel <N>"
     echo "stop with: nh-wlan coex stop"
     ;;
   status)
@@ -145,7 +196,7 @@ case "$1" in
     injection_capable && echo "injection: supported (injection driver loaded)" || echo "injection: not supported (stock driver)"
     if coexistence_enabled; then
       if [ -e /sys/class/net/$MON ]; then
-        echo "coexistence: available, $MON active alongside $IFACE"
+        echo "coexistence: available, $MON active on $(mon_freq) MHz"
       else
         echo "coexistence: available (start: nh-wlan coex)"
       fi
@@ -154,5 +205,5 @@ case "$1" in
     fi
     wifi_enabled && echo "Android Wi-Fi: on" || echo "Android Wi-Fi: off"
     ;;
-  *) echo "usage: nh-wlan monitor [channel, default 6] | managed | channel <N> | coex [stop] | status"; exit 1 ;;
+  *) echo "usage: nh-wlan monitor [channel, default 6] | managed | channel <N> | coex [stop | channel <N>] | status"; exit 1 ;;
 esac
