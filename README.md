@@ -5,7 +5,7 @@
 A Magisk / KernelSU module that adds the kernel-level features Kali NetHunter needs to the **Nothing Phone (3)** — **without replacing the kernel**. External USB Wi-Fi (monitor mode + injection), USB Bluetooth, the phone's **built-in** Bluetooth and Wi-Fi monitor mode (plus packet injection on the built-in Wi-Fi through an optional second module), USB-serial, USB-net and CAN are delivered as loadable kernel modules plus a few userspace helpers, all built against the stock Google GKI kernel.
 
 > **Device:** Nothing Phone (3) (codename *Metroid*, platform `sun`)
-> **Firmware this build targets:** Nothing OS C5.0 (`ab15756704`), kernel `6.6.127-android15-8-gf0987337fa35-ab15756704-4k`
+> **Firmware:** rebuilt and re-verified per Nothing OS build. Latest release [`v1.5`](../../releases/latest) targets **C5.0-261127-1550** (kernel `ab16146939`); the first release targeted C5.0-260924-2115 (kernel `ab15756704`, the build the verification figures below were first established on).
 > After a Nothing OS update that changes the kernel build, the modules must be rebuilt — see [Building from source](#building-from-source).
 
 ---
@@ -123,7 +123,7 @@ echo 1-1:1.0 > /sys/bus/usb/drivers/rtl8xxxu/unbind; echo 1-1:1.0 > /sys/bus/usb
 
 **You need:**
 
-1. **The flashable module** `nethunter-kmods-metroid-ab15756704.zip` from [Releases](../../releases).
+1. **The flashable module** `nethunter-kmods-metroid-ab<build>.zip` from [Releases](../../releases) — pick the release matching your firmware (`adb shell uname -r`); the latest is `ab16146939` (C5.0-261127-1550).
 2. **Your stock `init_boot.img`** for *your exact* firmware build, to root with Magisk and to roll back. Nothing's factory images are mirrored by the community [nothing_archive](https://github.com/spike0en/nothing_archive) (pick the build matching `adb shell getprop ro.build.fingerprint`). This repo does **not** redistribute Nothing's proprietary images.
 3. [Magisk](https://github.com/topjohnwu/Magisk/releases) (KernelSU in LKM mode also works).
 
@@ -159,7 +159,7 @@ Safety nets: a marker is written before each driver load and each Wi-Fi swap; if
 **4 — Kali NetHunter.** Install **NetHunter Generic ARM64 (Full)** for Magisk from [kali.org](https://www.kali.org/get-kali/#kali-mobile) (there is no Phone (3)-specific image; the generic one is correct), reboot, then set up the Kali chroot in the app. The NetHunter fixes below are applied automatically when this module is installed/booted.
 
 
-**Built-in Wi-Fi injection** is part of this one module and on by default: after boot it swaps the stock Wi-Fi driver **in memory** for a rebuilt one — same driver version, plus monitor-mode fixes and frame injection; the stock file in `vendor_dlkm` is untouched and comes back on any reboot without the module. It is bound to this exact firmware build (kernel, vendor build and stock driver are checked) and is skipped after a Nothing OS update until the driver is rebuilt. Turn it off with `nh-wlan-driver autoswap off`. Test results, limits and safety nets: [wlan-inject/README.md](wlan-inject/README.md).
+**Built-in Wi-Fi injection** is part of this one module and on by default: after boot it swaps the stock Wi-Fi driver **in memory** for a rebuilt one with monitor-mode fixes and frame injection; the stock file in `vendor_dlkm` is untouched and comes back on any reboot without the module. It is bound to this exact firmware build (kernel, vendor build and stock driver are checked) and is skipped after a Nothing OS update until the driver is rebuilt. Turn it off with `nh-wlan-driver autoswap off`. Test results, limits and safety nets: [wlan-inject/README.md](wlan-inject/README.md).
 
 ---
 
@@ -167,7 +167,7 @@ Safety nets: a marker is written before each driver load and each Wi-Fi swap; if
 
 An own boot kernel — **the same Google GKI kernel**, built from the same ACK commit (`f0987337fa35`) with the stock config, plus everything from the official NetHunter kernel-option list that can be added without changing the KMI (as modules, and System V IPC built in with a patch that keeps the `task_struct` layout; the comparison is in [kernel-recipe](kernel-recipe/README.uk.md#звірка-з-офіційним-списком-nethunter-106-опцій)). `uname -r` is the stock one and the KMI is identical to Google's build (all 9175 exports, same CRCs), so Qualcomm vendor modules and Google's `system_dlkm` modules load as usual. Verified live (without flashing, via `fastboot boot`): Wi-Fi with injection, LTE on both SIMs, every stock module; ISO-TP and J1939 functionally. How it is built and checked: [kernel-recipe/README.uk.md](kernel-recipe/README.uk.md).
 
-**Only for firmware C5.0-260924-2115** (kernel `ab15756704`).
+**Per firmware build** — released for C5.0-260924-2115 (`ab15756704`) and C5.0-261127-1550 (`ab16146939`); take `nethunter-boot.img` from the same release as your module.
 
 | Adds | State |
 |---|---|

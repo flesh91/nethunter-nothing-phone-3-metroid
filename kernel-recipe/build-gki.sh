@@ -1,28 +1,28 @@
 #!/bin/bash
 # NetHunter GKI kernel for Nothing Phone (3) "Metroid".
 #
-# Rebuilds the STOCK boot kernel — Google GKI 6.6.127-android15-8-gf0987337fa35-ab15756704-4k —
+# Rebuilds the STOCK boot kernel - Google GKI 6.6.127-android15-8-g48ecd0dc7be8-ab16146939-4k -
 # from its exact ACK commit with the exact stock config (ikconfig from the stock boot.img),
 # adds kernel-recipe/nethunter.config, and checks the result against the vmlinux.symvers Google
 # published for that same build, so every stock vendor/GKI module keeps loading.
 #
 # Run inside the nh-kbuild image (arm64 Ubuntu, clang/lld 18, pahole 1.25):
 #   docker run --rm -v nh-gki-src:/src -v nh-gki-out:/out \
-#     -v "$PWD/kernel-recipe":/r:ro -v "$PWD/kernel/ref-ab15756704":/ref:ro \
+#     -v "$PWD/kernel-recipe":/r:ro -v "$PWD/kernel/ref-ab16146939":/ref:ro \
 #     nh-kbuild bash /r/build-gki.sh [config|build|check|all]
-#   /src : ACK kernel/common @ f0987337fa35 on a CASE-SENSITIVE fs (a Docker volume, not macOS APFS)
-#   /ref : stock.config + vmlinux.symvers + abi_symbollist.raw (ci.android.com build 15756704)
+#   /src : ACK kernel/common @ 48ecd0dc7be8 on a CASE-SENSITIVE fs (a Docker volume, not macOS APFS)
+#   /ref : stock.config + vmlinux.symvers + abi_symbollist.raw (ci.android.com build 16146939)
 # Source patches: kernel-recipe/patches/*.patch, applied in name order by the config stage. /src must
 # be the clean commit or exactly that commit + these patches; anything else stops the build.
 set -uo pipefail
 shopt -s nullglob
-ACK_SHA=f0987337fa351d7e303b071df533fd4c1c194687
+ACK_SHA=48ecd0dc7be82d5759416ee837296f4f271742d5
 # The release string must equal stock exactly: system_dlkm keeps its modules under
 # /system_dlkm/lib/modules/<uname -r>/, so any other string means none of them are found.
 # Kleaf builds it as  6.6.127 + <localversion file> + CONFIG_LOCALVERSION("-4k"),  with an
 # empty scm part because it builds without .git. We do the same: a localversion file in O=
 # and GIT_DIR pointed nowhere for make (scripts/setlocalversion then adds no -g<sha>/-dirty).
-LOCALVER_FILE="-android15-8-gf0987337fa35-ab15756704"
+LOCALVER_FILE="-android15-8-g48ecd0dc7be8-ab16146939"
 WANT_REL="6.6.127${LOCALVER_FILE}-4k"
 SRC=/src OUT=/out R=/r REF=/ref
 LOG="$OUT/build-gki.log"
