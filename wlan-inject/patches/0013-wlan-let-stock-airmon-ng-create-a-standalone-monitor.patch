@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loukious <24696530+Loukious@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:52:50 +0200
+Subject: [PATCH 13/15] wlan: let stock airmon-ng create a standalone monitor
+
+Stock `airmon-ng start wlan0` (and wifite / airgeddon) downs the STA, then
+creates a monitor VIF with an arbitrary name through nl80211. Our
+add_monitor_check only admitted a coexistence monitor named "mon0", so a
+plain `iw ... type monitor` from these tools returned -EOPNOTSUPP (-95).
+
+Detect the idle "STA present but downed, nothing else active" state
+(hdd_monitor_can_start_standalone) and admit a standalone monitor without
+coexistence; drop the "mon0"-only name restriction so any tool name works.
+On the virtual-intf path, restore psoc component state with an idle restart
+before monitor admission when coexistence is enabled.
+
+Port of Loukious 0254 (add-stock-airmon-monitor-compatibility) to the
+Nothing 5.2.1.123K tree. Loukious 0253's 3-arg
+policy_mgr_check_mon_concurrency(psoc, false, false) is not ported here;
+mapped to our 2-arg (psoc, ap_owner) signature with ap_owner = false.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ qcacld-3.0/core/hdd/src/wlan_hdd_main.c | 70 ++++++++++++++++++++++++-
+ qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c  | 14 +++++
+ 2 files changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+index 13ade5a..2e49852 100644
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -24489,6 +24489,71 @@ bool wlan_hdd_is_session_type_monitor(uint8_t session_type)
+ 		return false;
+ }
+ 
++static bool hdd_monitor_can_start_standalone(struct hdd_context *hdd_ctx)
++{
++	struct hdd_adapter *adapter, *next;
++	struct wlan_hdd_link_info *link;
++	struct wlan_objmgr_vdev *vdev;
++	bool allowed = true, have_sta = false;
++	wlan_net_dev_ref_dbgid dbg = NET_DEV_HOLD_GET_ADAPTER;
++
++	/* Stock airmon-ng downs the STA before creating its monitor VIF.  Do
++	 * not reinterpret an active or transitional owner as standalone mode.
++	 */
++	if (!hdd_ctx->pdev || hdd_is_connection_in_progress(NULL, NULL) ||
++	    ucfg_is_nan_disc_active(hdd_ctx->psoc) ||
++	    ucfg_nan_is_enable_disable_in_progress(hdd_ctx->psoc) ||
++	    ucfg_scan_get_pdev_status(hdd_ctx->pdev) != SCAN_NOT_IN_PROGRESS ||
++	    policy_mgr_is_hw_mode_change_in_progress(hdd_ctx->psoc) ||
++	    policy_mgr_is_set_link_in_progress(hdd_ctx->psoc) ||
++	    policy_mgr_mode_specific_connection_count(hdd_ctx->psoc,
++						     PM_STA_MODE, NULL) ||
++	    QDF_IS_STATUS_ERROR(policy_mgr_check_mon_concurrency(
++						hdd_ctx->psoc, false)))
++		return false;
++
++	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next, dbg) {
++		if (!allowed)
++			goto next_adapter;
++		if (adapter->device_mode == QDF_SAP_MODE ||
++		    adapter->device_mode == QDF_P2P_GO_MODE ||
++		    adapter->device_mode == QDF_P2P_CLIENT_MODE ||
++		    adapter->device_mode == QDF_NDI_MODE ||
++		    adapter->device_mode == QDF_OCB_MODE) {
++			allowed = false;
++			goto next_adapter;
++		}
++		if (adapter->device_mode != QDF_STA_MODE)
++			goto next_adapter;
++		have_sta = true;
++		if (adapter->dev->flags & IFF_UP ||
++		    test_bit(DEVICE_IFACE_OPENED, &adapter->event_flags)) {
++			allowed = false;
++			goto next_adapter;
++		}
++		hdd_adapter_for_each_active_link_info(adapter, link) {
++			vdev = hdd_objmgr_get_vdev_by_user(link, WLAN_OSIF_CM_ID);
++			if (!vdev)
++				continue;
++			if (ucfg_cm_is_vdev_connected(vdev) ||
++			    ucfg_cm_is_vdev_connecting(vdev) ||
++			    ucfg_cm_is_vdev_disconnecting(vdev) ||
++			    ucfg_cm_is_vdev_roaming(vdev) ||
++			    ucfg_scan_get_pno_in_progress(vdev) ||
++			    mlme_is_chan_switch_in_progress(vdev) ||
++			    QDF_IS_STATUS_SUCCESS(wlan_vdev_is_restart_progress(vdev)))
++				allowed = false;
++			hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_CM_ID);
++			if (!allowed)
++				break;
++		}
++next_adapter:
++		hdd_adapter_dev_put_debug(adapter, dbg);
++	}
++
++	return allowed && have_sta;
++}
++
+ int
+ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
+ 			   struct hdd_adapter **adapter,
+@@ -24509,6 +24574,8 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
+ 	};
+ 
+ 	sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
++	if (use_coex && hdd_monitor_can_start_standalone(hdd_ctx))
++		use_coex = false;
+ 	if (!sta_adapter && !use_coex) {
+ 		hdd_err("No station adapter");
+ 		return -EINVAL;
+@@ -24523,8 +24590,7 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
+ 		if (!hdd_ctx->sta_mon_work_initialized ||
+ 		    !hdd_ctx->config->advertise_concurrent_operation ||
+ 		    ucfg_pkt_capture_get_mode(hdd_ctx->psoc) !=
+-						PACKET_CAPTURE_MODE_DISABLE ||
+-		    strcmp(name, "mon0"))
++						PACKET_CAPTURE_MODE_DISABLE)
+ 			return -EOPNOTSUPP;
+ 		wlan_mlme_sta_mon_register(hdd_ctx->psoc,
+ 					  hdd_sta_mon_queue_stop, hdd_ctx);
+diff --git a/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c b/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+index 5abf5a3..4c6e171 100644
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+@@ -1119,6 +1119,20 @@ _wlan_hdd_add_virtual_intf(struct wiphy *wiphy,
+ 	if (errno)
+ 		return ERR_PTR(errno);
+ 
++	/* Airmon-ng can let the psoc idle after downing its station.  Restore
++	 * component state before monitor admission queries, and before taking
++	 * the controller admission reference across possible reinitialization.
++	 */
++	if (type == NL80211_IFTYPE_MONITOR && hdd_monitor_coexist_enabled()) {
++		errno = wlan_hdd_validate_context(hdd_ctx);
++		if (!errno)
++			errno = hdd_trigger_psoc_idle_restart(hdd_ctx);
++		if (errno) {
++			wdev = ERR_PTR(errno);
++			goto destroy_sync;
++		}
++	}
++
+ 	if (!wlan_mlme_sta_mon_admission_begin(hdd_ctx->psoc)) {
+ 		wdev = ERR_PTR(-EBUSY);
+ 		goto destroy_sync;

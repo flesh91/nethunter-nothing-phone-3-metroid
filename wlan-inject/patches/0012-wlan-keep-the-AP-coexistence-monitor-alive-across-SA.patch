@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: flesh91 <flesh91@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 14:02:33 +0200
+Subject: [PATCH 12/15] wlan: keep the AP coexistence monitor alive across SAP
+ updates too
+
+The earlier fix (dd92aec) gated the update_begin keep-alive to non-AP
+monitors to preserve AP CSA's QUIESCING handshake, but that left an
+AP-owner coexistence monitor torn down ~8 ms after it armed: adding the
+monitor vdev bounces the SAP (HT20/40 OBSS coex, beacon/TBTT re-template)
+through hdd_set_sap_ht2040_mode and friends, each of which calls
+wlan_mlme_sta_mon_update_begin, and the AP gate invalidated the monitor on
+every one.
+
+Drop the invalidate from update_begin entirely (STA and AP). A transient
+radio update never changes the home channel, so it must not tear down a
+running coex monitor; the updates count still defers a fresh arm. Genuine
+channel changes keep their own teardown paths: roam, disconnect, STA CSA
+(csa_offload), AP CSA (wlan_hdd_hostapd's own fw_timeout) and radar.
+
+Verified on WCN7750 / Nothing Phone (3): a hand-built hostapd AP (ap0,
+ch6) plus `iw ... mon0 flags otherbss` keeps mon0 up (flags 0x1003) and
+capturing (rx 94 -> 180) alongside the live AP; dmesg shows the AP vdev +
+monitor vdev coexisting with no spontaneous destroy_helper. STA+monitor is
+unaffected (the gate was already a no-op for the STA case).
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ .../mlme/dispatcher/src/wlan_mlme_api.c       | 26 +++++++++----------
+ 1 file changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+index 4e775cc..d81467e 100644
+--- a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
++++ b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+@@ -499,21 +499,21 @@ void wlan_mlme_sta_mon_update_begin(struct wlan_objmgr_psoc *psoc)
+ 	if (!ctrl)
+ 		return;
+ 	spin_lock_irqsave(&sta_mon_lock, flags);
+-	ctrl->updates++;
+ 	/*
+-	 * A transient STA-side radio update (a scan or remain-on-channel) leaves
+-	 * the monitor's home channel unchanged, so it must not destroy a running
+-	 * STA-coexistence monitor: the radio returns to the home channel when the
+-	 * update ends and the monitor keeps delivering on it, while the bumped
+-	 * updates count already defers any fresh arm until the update drains.
+-	 * Tearing the monitor down here is what made every framework scan kill a
+-	 * healthy coex monitor within ~1s. AP-owned monitors still quiesce,
+-	 * because an AP-side update tracks a real beacon/channel change; genuine
+-	 * STA channel changes (roam, disconnect, CSA) invalidate through their
+-	 * own paths.
++	 * A transient radio update — a scan, a remain-on-channel, or an AP-side
++	 * refresh (HT20/40 OBSS coex, beacon/TBTT re-template when another vdev is
++	 * added) — leaves the monitor's home channel unchanged, so it must NOT
++	 * destroy a running coexistence monitor, STA- or AP-owned: the radio
++	 * returns to the home channel when the update ends and the monitor keeps
++	 * delivering on it. Only count the update so a fresh arm is deferred until
++	 * it drains. Tearing the monitor down here is what killed a healthy STA
++	 * coex monitor on every framework scan, and an AP coex monitor ~8 ms after
++	 * arm (adding the monitor vdev bounces the SAP through this path). Genuine
++	 * channel changes invalidate through their own event paths: roam
++	 * (CM_ROAM_NOTIF_ROAM_START), disconnect, STA CSA (csa_offload), AP CSA
++	 * (wlan_hdd_hostapd's own fw_timeout around the channel switch) and radar.
+ 	 */
+-	if (ctrl->stop && sta_mon_ap_lease_locked(ctrl))
+-		sta_mon_invalidate_locked(ctrl);
++	ctrl->updates++;
+ 	spin_unlock_irqrestore(&sta_mon_lock, flags);
+ }
+ 

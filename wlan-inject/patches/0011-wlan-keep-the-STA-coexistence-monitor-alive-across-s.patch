@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: flesh91 <flesh91@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 12:22:12 +0200
+Subject: [PATCH 11/15] wlan: keep the STA coexistence monitor alive across
+ scans
+
+wlan_mlme_sta_mon_update_begin() invalidated (and so tore down) the
+coexistence monitor on every scan. wlan_scan_start() brackets every scan
+with update_begin()/update_end(), and on a busy Android system scans fire
+roughly once a second, so a healthy STA+monitor coexistence monitor was
+destroyed within ~1s of coming up (hdd_sta_mon_stop_work -> dev_close +
+vdev destroy). A scan leaves the STA home channel unchanged and returns to
+it, so a transient radio update must not destroy the monitor: the bumped
+updates count already defers a fresh arm while the scan is in flight, and
+genuine channel changes (roam, disconnect, CSA) invalidate through their
+own paths.
+
+Gate the invalidate behind sta_mon_ap_lease_locked() so only an AP-owned
+monitor still quiesces on an update (an AP-side update tracks a real
+beacon/channel change); a STA coexistence monitor now keeps delivering
+across scans.
+
+Verified on WCN7750 / Nothing Phone (3): mon0 stays up and captures for
+60s+ under normal Android scanning (rx past 300k frames), real 802.11
+radiotap frames via tcpdump, STA ping 0% loss throughout.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ .../components/mlme/dispatcher/src/wlan_mlme_api.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+index 635ad8f..4e775cc 100644
+--- a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
++++ b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+@@ -500,7 +500,19 @@ void wlan_mlme_sta_mon_update_begin(struct wlan_objmgr_psoc *psoc)
+ 		return;
+ 	spin_lock_irqsave(&sta_mon_lock, flags);
+ 	ctrl->updates++;
+-	if (ctrl->stop)
++	/*
++	 * A transient STA-side radio update (a scan or remain-on-channel) leaves
++	 * the monitor's home channel unchanged, so it must not destroy a running
++	 * STA-coexistence monitor: the radio returns to the home channel when the
++	 * update ends and the monitor keeps delivering on it, while the bumped
++	 * updates count already defers any fresh arm until the update drains.
++	 * Tearing the monitor down here is what made every framework scan kill a
++	 * healthy coex monitor within ~1s. AP-owned monitors still quiesce,
++	 * because an AP-side update tracks a real beacon/channel change; genuine
++	 * STA channel changes (roam, disconnect, CSA) invalidate through their
++	 * own paths.
++	 */
++	if (ctrl->stop && sta_mon_ap_lease_locked(ctrl))
+ 		sta_mon_invalidate_locked(ctrl);
+ 	spin_unlock_irqrestore(&sta_mon_lock, flags);
+ }

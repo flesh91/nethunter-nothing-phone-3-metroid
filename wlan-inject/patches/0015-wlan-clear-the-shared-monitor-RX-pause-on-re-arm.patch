@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loukious <24696530+Loukious@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:52:50 +0200
+Subject: [PATCH 15/15] wlan: clear the shared-monitor RX pause on re-arm
+
+After `nh-wlan coex stop`, monitor teardown can pause the shared-monitor RX
+again while flushing the old vdev's rings. The next `coex` then armed with
+RX still paused, so mon0 came up but captured nothing the second time.
+
+Clear the pause (dp_mon_sta_coex_unpause) when a fresh arm passes the
+invalidation guard in wlan_mlme_sta_mon_arm.
+
+Port of Loukious 0258 (reset-shared-monitor-pause-on-arm), mlme hunk, to
+the Nothing 5.2.1.123K tree. The patch's wlan_hdd_rx_monitor.c errno hunk
+is already covered by 5c0f814 and is omitted.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+index d81467e..118c0d1 100644
+--- a/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
++++ b/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+@@ -42,6 +42,7 @@
+ #include "wlan_reg_services_api.h"
+ #include "wlan_policy_mgr_api.h"
+ #include "cds_api.h"
++#include "cdp_txrx_mon.h"
+ #include <linux/spinlock.h>
+ 
+ /* All callbacks are nonblocking; no firmware response is waited for here. */
+@@ -173,6 +174,10 @@ bool wlan_mlme_sta_mon_arm(struct wlan_objmgr_psoc *psoc,
+ 	    !ctrl->fw_uncertain && !(snapshot->ap_owner && snapshot->exclusive) &&
+ 	    ctrl->state == WLAN_STA_MON_QUIESCED &&
+ 	    ctrl->snapshot.generation == snapshot->generation) {
++		/* Teardown can pause RX again while flushing the old vdev's rings.
++		 * Clear it only for a new arm under the invalidation guard.
++		 */
++		dp_mon_sta_coex_unpause(wlan_psoc_get_dp_handle(psoc));
+ 		snapshot->generation++;
+ 		ctrl->snapshot = *snapshot;
+ 		ctrl->state = WLAN_STA_MON_ARMING;

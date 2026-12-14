@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loukious <24696530+Loukious@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:52:50 +0200
+Subject: [PATCH 14/15] wlan: share a live STA channel with a narrower monitor
+
+Allow a 20 MHz monitor to share a 40/80 MHz STA channel without forcing a
+retune. Derive the live chandef, validate it (ieee80211_get_channel +
+cfg80211_chandef_valid, carrying the 11be puncture bitmap), and accept the
+request when cfg80211_chandef_compatible() narrows it into the live channel
+- not only on an exact match.
+
+Port of Loukious 0257 (allow-compatible-shared-monitor-channels) to the
+Nothing 5.2.1.123K tree.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c b/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
+index c5d7a4e..314b6db 100644
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
+@@ -30979,10 +30979,19 @@ static int hdd_sta_mon_check_chandef(struct hdd_adapter *adapter,
+ 	ret = hdd_sta_mon_get_channel(adapter, &channel);
+ 	if (ret)
+ 		return ret;
++	bound.chan = ieee80211_get_channel(adapter->hdd_ctx->wiphy,
++					 channel.ch_freq);
++	if (!bound.chan)
++		return -EINVAL;
+ 	bound.center_freq1 = channel.ch_cfreq1 ?: channel.ch_freq;
+ 	wlan_hdd_update_chandef(&bound, channel.ch_width,
+ 				channel.ch_cfreq2, false);
+ 	wlan_hdd_set_chandef_for_11be(&bound, &channel);
++#if defined(WLAN_FEATURE_11BE) && defined(CFG80211_RU_PUNC_CHANDEF)
++	bound.punctured = channel.puncture_bitmap;
++#endif
++	if (!cfg80211_chandef_valid(&bound))
++		return -EINVAL;
+ 	same = requested->chan->center_freq == channel.ch_freq &&
+ 		hdd_map_nl_chan_width(requested->width) == channel.ch_width &&
+ 		requested->center_freq1 == bound.center_freq1 &&
+@@ -30993,7 +31002,8 @@ static int hdd_sta_mon_check_chandef(struct hdd_adapter *adapter,
+ 	if (channel.puncture_bitmap)
+ 		return -EOPNOTSUPP;
+ #endif
+-	if (same)
++	/* A narrower monitor can share the live channel without a retune. */
++	if (same || cfg80211_chandef_compatible(requested, &bound) == &bound)
+ 		return 0;
+ 	if (requested->chan->flags & (IEEE80211_CHAN_DISABLED |
+ 				     IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))
